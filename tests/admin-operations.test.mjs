@@ -64,6 +64,21 @@ test('admin review, owner search, assignment removal and reassignment preserve a
   assert.equal(dashboard.data.stats.pending, 0); assert.equal(dashboard.data.stats.unassignedShops, 2);
   assert.ok(dashboard.data.actions.some(a => a.kind === 'catalog_unlink-shop-user'));
   assert.equal(db.prepare('SELECT count(*) AS n FROM shops').get().n, 3);
+  // These IDs and email patterns formerly triggered an unauthorized GET-time claim.
+  for (const id of ['shop-009', 'research-hp-rehari']) db.prepare('INSERT INTO shops(id,name,area,city,status,owner_id) VALUES (?,?,?,?,?,?)').run(id, 'Ownership fixture', 'Fixture area', 'Jammu', 'pending', ownerId);
+  const relationships = db.prepare('SELECT id,owner_id,status FROM shops ORDER BY id').all();
+  for (const email of ['sid-claim@operations.invalid', 'someone-mietjammu@operations.invalid']) {
+    const stranger = await call('auth/signup', { email, password: 'unrelated-owner-password' });
+    assert.equal(stranger.status, 200);
+    const signedIn = await call('auth/login', { email, password: 'unrelated-owner-password' });
+    assert.equal(signedIn.status, 200);
+    assert.deepEqual((await call('owner', null, signedIn.cookie)).data.shops, []);
+    assert.deepEqual((await call('shop/catalog', null, signedIn.cookie)).data.shops, []);
+    assert.equal((await call('shop/status?shop=shop-009', null, signedIn.cookie)).status, 403);
+    assert.equal((await call('shop-details', { shop_id: 'shop-009', name: 'Unauthorized' }, signedIn.cookie)).status, 403);
+    assert.deepEqual(db.prepare('SELECT id,owner_id,status FROM shops ORDER BY id').all(), relationships);
+  }
+  assert.equal((await call('shop/status?shop=shop-009', null, owner.cookie)).status, 200);
 });
 
 test('admin review views distinguish approval, assignment and verification and escape owner data', () => {

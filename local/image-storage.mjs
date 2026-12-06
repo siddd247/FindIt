@@ -8,6 +8,17 @@ const safeId = filename => {
   return filename.slice(0, -4).toLowerCase();
 };
 
+/** Hosted requests must never silently store uploaded images on temporary disk. */
+export function createApplicationImageStorage({ directory, env = process.env } = {}) {
+  if (env.VERCEL === '1' && env.IMAGE_STORAGE && env.IMAGE_STORAGE !== 'cloudinary') {
+    throw new Error('Vercel requires persistent Cloudinary storage; mock images are only supported outside Vercel.');
+  }
+  if (env.VERCEL === '1' || env.IMAGE_STORAGE === 'cloudinary' || env.CLOUDINARY_CLOUD_NAME || env.CLOUDINARY_API_KEY || env.CLOUDINARY_API_SECRET) {
+    return createCloudinaryStorage({ cloudName: env.CLOUDINARY_CLOUD_NAME, apiKey: env.CLOUDINARY_API_KEY, apiSecret: env.CLOUDINARY_API_SECRET, publicIdPrefix: env.CLOUDINARY_PUBLIC_ID_PREFIX || 'nearbuy' });
+  }
+  return createMockCloudinaryStorage({ directory });
+}
+
 /** Local, isolated Cloudinary stand-in for Phase 1. It never talks to Cloudinary. */
 export function createMockCloudinaryStorage({ directory }) {
   if (!directory) throw new Error('A test-only image directory is required.');

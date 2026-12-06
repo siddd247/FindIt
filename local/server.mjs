@@ -2,7 +2,7 @@ import {ownerShop,shopDetails,rejectShopAuthorityFields} from './shop-management
 import {themeAssetColors,renderThemeAsset} from './theme-assets.mjs';
 import {CATALOG_CONFIG as catalogConfig} from '../web/shop-pricing-config.mjs?v=20261017-final';
 import {shopOfferApi} from './shop-offers.mjs';
-import {createCloudinaryStorage,createMockCloudinaryStorage} from './image-storage.mjs';
+import {createApplicationImageStorage} from './image-storage.mjs';
 import {openApplicationDatabase} from './database.mjs';
 import {withTransaction} from './db-utils.mjs';
 import {listModels,getModel,archivedModel} from './catalog-read.mjs';
@@ -11,7 +11,7 @@ import { readFileSync, existsSync, mkdirSync, statSync, copyFileSync } from 'nod
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
-import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash, createHmac } from 'node:crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { config } from '../lib/config.ts';
 import { migrateAsync } from './migrate.mjs';
 import {securitySettings,adminAuthRoutes} from './admin-auth.mjs';
@@ -25,15 +25,11 @@ const dataDir=path.resolve(root,process.env.VERCEL==='1'?path.join(os.tmpdir(),'
 mkdirSync(dataDir,{recursive:true});mkdirSync(path.join(dataDir,'uploads'),{recursive:true});
 const seedDb=path.join(root,'local','seed.sqlite'),liveDb=path.join(dataDir,'stock.sqlite');
 if(process.env.VERCEL==='1'&&existsSync(seedDb)){let needCopy=false;try{if(!existsSync(liveDb))needCopy=true;else if(statSync(liveDb).size<1000000||statSync(liveDb).mtimeMs<statSync(seedDb).mtimeMs)needCopy=true;}catch{needCopy=true;}if(needCopy)try{copyFileSync(seedDb,liveDb);}catch{}}
-const hasCloudinary=Boolean(process.env.CLOUDINARY_CLOUD_NAME&&process.env.CLOUDINARY_API_KEY&&process.env.CLOUDINARY_API_SECRET);
-const imageStorage=hasCloudinary
- ?createCloudinaryStorage()
- :createMockCloudinaryStorage({directory:path.join(dataDir,'uploads')});
+const imageStorage=createApplicationImageStorage({directory:path.join(dataDir,'uploads')});
 const db=openApplicationDatabase({dataDir});
 if(db.kind==='sqlite')await db.exec(process.env.VERCEL==='1'?'PRAGMA journal_mode=MEMORY;':'PRAGMA journal_mode=WAL;');
 await db.exec(readFileSync(path.join(root,'local','schema.sql'),'utf8'));
 await migrateAsync(db);
-if(process.env.VERCEL==='1'){try{const s9=await one("SELECT owner_id FROM shops WHERE id='shop-009'");if(!s9?.owner_id){await run("UPDATE shops SET owner_id='b6502e5f-c61a-45ae-9b9f-d8b5bb7c616d',status='active' WHERE id IN ('shop-009','research-hp-rehari')");await run("UPDATE shops SET owner_id='6f1dd32f-3daf-4bf3-ad7e-469f42412b87',status='active' WHERE id='shop-011'");}}catch{}}
 const id=()=>randomUUID(),now=()=>new Date().toISOString(),hash=s=>createHash('sha256').update(s).digest('hex');
 const all=(sql,...args)=>db.prepare(sql).all(...args),one=(sql,...args)=>db.prepare(sql).get(...args),run=(sql,...args)=>db.prepare(sql).run(...args);
 function transaction(fn){return withTransaction(db,fn);}
@@ -44,33 +40,68 @@ async function insert(table,entry,connection=db){const fields=Object.keys(entry)
 async function seed(actor='system'){await transaction(async tx=>{for(const [table,entries] of Object.entries(sampleData()))for(const entry of entries){const value=table==='shops'&&entry.status==='verified'?{...entry,status:'active'}:entry;await tx.prepare(`INSERT OR IGNORE INTO ${table} (${Object.keys(value).join(',')}) VALUES (${Object.keys(value).map(()=>'?').join(',')})`).run(...Object.values(value));}await tx.prepare('INSERT INTO admin_actions(id,actor_id,kind,target_id,details,created_at) VALUES (?,?,?,?,?,?)').run(id(),actor,'seed','sample-data',JSON.stringify({shops:20,products:80}),now());});}
 if(!await one('SELECT id FROM categories LIMIT 1')){if(process.env.SEED_SAMPLE_DATA!=='0'&&process.env.SEED_SAMPLE_DATA!=='false'){await seed();}for(const category of categories)await insert('categories',category);}
 const security=securitySettings(dataDir);
-const SESSION_SECRET=process.env.SESSION_SECRET||'nearbuy-session-secret-key-2026';
+export function createRateLimiter({readLimit=60,writeLimit=15,windowMs=60000,burstLimit=15,burstWindowMs=2000,violationLimit=3,violationWindowMs=120000,blockDurationMs=300000,now=()=>Date.now()}={}){
+ const buckets=new Map(),bursts=new Map(),violations=new Map(),blockedIps=new Map(),suspiciousHitsByIp=new Map();
+ let totalAllowed=0,suspiciousHits=0,checks=0;
+ function recordSuspicious(ip){suspiciousHits++;suspiciousHitsByIp.set(ip,(suspiciousHitsByIp.get(ip)||0)+1);}
+ function prune(t){
+  for(const [k,list] of buckets){const fresh=list.filter(ts=>ts>t-windowMs);if(fresh.length)buckets.set(k,fresh);else buckets.delete(k);}
+  for(const [k,list] of bursts){const fresh=list.filter(ts=>ts>t-burstWindowMs);if(fresh.length)bursts.set(k,fresh);else bursts.delete(k);}
+  for(const [k,list] of violations){const fresh=list.filter(ts=>ts>t-violationWindowMs);if(fresh.length)violations.set(k,fresh);else violations.delete(k);}
+  for(const [k,entry] of blockedIps){if(t>=entry.blockedUntil)blockedIps.delete(k);}
+ }
+ function check(ip,bucket='read'){
+  const t=now();
+  if(++checks%500===0)prune(t);
+  const activeBlock=blockedIps.get(ip);
+  if(activeBlock){
+   if(t<activeBlock.blockedUntil){recordSuspicious(ip);return {allowed:false,status:429,retryAfter:Math.max(1,Math.ceil((activeBlock.blockedUntil-t)/1000)),reason:activeBlock.reason,blocked:true};}
+   blockedIps.delete(ip);
+  }
+  const burstList=(bursts.get(ip)||[]).filter(ts=>ts>t-burstWindowMs);
+  burstList.push(t);
+  bursts.set(ip,burstList);
+  if(burstList.length>burstLimit){
+   blockedIps.set(ip,{blockedUntil:t+blockDurationMs,blockedAt:t,reason:'burst_spam'});
+   recordSuspicious(ip);
+   return {allowed:false,status:429,retryAfter:Math.max(1,Math.ceil(blockDurationMs/1000)),reason:'burst_spam',blocked:true};
+  }
+  const limit=bucket==='write'?writeLimit:readLimit,key=`${ip}:${bucket}`;
+  const timestamps=(buckets.get(key)||[]).filter(ts=>ts>t-windowMs);
+  if(timestamps.length>=limit){
+   buckets.set(key,timestamps);
+   recordSuspicious(ip);
+   const vList=(violations.get(ip)||[]).filter(ts=>ts>t-violationWindowMs);
+   vList.push(t);
+   violations.set(ip,vList);
+   if(vList.length>=violationLimit){
+    blockedIps.set(ip,{blockedUntil:t+blockDurationMs,blockedAt:t,reason:'repeated_violations'});
+    return {allowed:false,status:429,retryAfter:Math.max(1,Math.ceil(blockDurationMs/1000)),reason:'repeated_violations',blocked:true};
+   }
+   return {allowed:false,status:429,retryAfter:Math.max(1,Math.ceil((timestamps[0]+windowMs-t)/1000)),reason:'rate_limit_exceeded',blocked:false};
+  }
+  timestamps.push(t);
+  buckets.set(key,timestamps);
+  totalAllowed++;
+  return {allowed:true,remaining:limit-timestamps.length,limit};
+ }
+ function getStats(){
+  const t=now(),activeBlockedIps=[];
+  for(const [ip,entry] of blockedIps){
+   if(t<entry.blockedUntil)activeBlockedIps.push({ip,reason:entry.reason,blockedAt:new Date(entry.blockedAt).toISOString(),blockedUntil:new Date(entry.blockedUntil).toISOString(),retryAfterSeconds:Math.max(1,Math.ceil((entry.blockedUntil-t)/1000))});
+   else blockedIps.delete(ip);
+  }
+  return {activeBlockedIps,suspiciousHitCounts:{total:suspiciousHits,byIp:Object.fromEntries(suspiciousHitsByIp)},totalAllowedRequests:totalAllowed};
+ }
+ return {check,getStats};
+}
+export const rateLimiter=createRateLimiter();
 async function rate(key,max=30,seconds=3600){const k=hash(key+':'+Math.floor(Date.now()/(seconds*1000)));await run('INSERT INTO rate_limits VALUES (?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1',k,new Date(Date.now()+seconds*1000).toISOString());if((await one('SELECT count FROM rate_limits WHERE id=?',k)).count>max)fail(429,'Too many requests. Please try again later.');}
 async function current(req){
  const token=req.headers.cookie?.match(/(?:^|; )nearby_session=([^;]+)/)?.[1];
  if(!token)return null;
  const tokenDigest=hash(token);
- let u=await one("SELECT users.id,users.email,users.role FROM users JOIN sessions ON sessions.user_id=users.id WHERE sessions.id=? AND sessions.expires_at>? AND users.deleted_at IS NULL AND users.role IN ('owner','shop') AND users.status='active'",tokenDigest,now());
- if(!u&&token.includes('.')){
-  const parts=token.split('.');
-  if(parts.length===4){
-   const [rand,userId,issuedAtStr,sig]=parts,issuedAt=Number(issuedAtStr),time=Date.now();
-   if(Number.isFinite(issuedAt)&&time>=issuedAt&&(time-issuedAt)<7*86400000){
-    const loggedOut=await one("SELECT id FROM admin_actions WHERE kind='owner_logout' AND target_id=?",tokenDigest);
-    if(!loggedOut){
-     const userRow=await one("SELECT id,email,role,password_hash FROM users WHERE id=? AND deleted_at IS NULL AND role IN ('owner','shop') AND status='active'",userId);
-     if(userRow?.password_hash){
-      const expectedSig=createHmac('sha256',SESSION_SECRET+':'+userRow.password_hash).update(`${rand}:${userId}:${issuedAtStr}`).digest('hex');
-      if(sig.length===expectedSig.length&&timingSafeEqual(Buffer.from(sig),Buffer.from(expectedSig))){
-       const expStr=new Date(issuedAt+7*86400000).toISOString();
-       await run('INSERT OR REPLACE INTO sessions(id,user_id,expires_at) VALUES (?,?,?)',tokenDigest,userRow.id,expStr);
-       u={id:userRow.id,email:userRow.email,role:userRow.role};
-      }
-     }
-    }
-   }
-  }
- }
+ const u=await one("SELECT users.id,users.email,users.role FROM users JOIN sessions ON sessions.user_id=users.id WHERE sessions.id=? AND sessions.expires_at>? AND users.deleted_at IS NULL AND users.role IN ('owner','shop') AND users.status='active'",tokenDigest,now());
  return u?{...u,userId:u.id,displayName:u.email}:null;
 }
 async function user(req){const u=await current(req);if(!u)fail(401,'Sign in to manage your shop.');return u;}
@@ -84,13 +115,23 @@ async function event(actor,before,after,kind,connection=db){await connection.pre
 function validListing(b){if(!['in_stock','low_stock','out_of_stock'].includes(b.status_reported))fail(400,'Choose a stock status.');if(!config.currencies.includes(b.currency))fail(400,'Choose INR or USD.');if(!Number.isFinite(Number(b.price_min))||Number(b.price_min)<=0||Number(b.price_min)>1e9)fail(400,'Enter a positive price.');if(b.price_max!==''&&b.price_max!=null&&(!Number.isFinite(Number(b.price_max))||Number(b.price_max)<Number(b.price_min)))fail(400,'Maximum price must be at least the minimum price.');if(b.quantity!==''&&b.quantity!=null&&(!Number.isInteger(Number(b.quantity))||Number(b.quantity)<0))fail(400,'Quantity must be a non-negative whole number.');}
 async function createShop(req,b){const u=await current(req),details=await shopDetails(db,b);const shop={id:id(),owner_id:u?.id||null,city:config.city,lat:null,lng:null,phone:null,pincode:null,hours:null,photos:'[]',categories:'[]',...details,status:'pending',verification_status:'unverified',verified_at:null};await transaction(async tx=>{await insert('shops',shop,tx);await audit(u?.id||'visitor','shop_submit',shop.id,{visitor:!u},tx);});return shop;}
 
-async function handleApi(req,res,url,b){const route=url.pathname.slice(5),p=url.searchParams,ip=req.socket?.remoteAddress??'unknown';
+async function handleApi(req,res,url,b){const route=url.pathname.slice(5),p=url.searchParams,ip=(process.env.VERCEL==='1'||process.env.TRUST_PROXY==='1'?String(req.headers['x-forwarded-for']||'').split(',')[0].trim():'')||req.socket?.remoteAddress||'unknown';
+ if(req.method==='GET'&&route==='admin/rate-limit-stats'){
+  let authStatus=null,authData=null,authCookie;
+  try{await adminApi({db,req,res,url,body:b,json:(_res,data,status=200,c)=>{authStatus=status;authData=data;authCookie=c;}});}catch(e){if(e.status!==404)throw e;authStatus=404;}
+  if(authStatus&&authStatus!==404)return json(res,authData,authStatus,authCookie);
+  return json(res,rateLimiter.getStats());
+ }
+ if(process.env.ENABLE_RATE_LIMIT==='1'||!process.env.NODE_TEST_CONTEXT){
+  const rl=rateLimiter.check(ip,req.method==='GET'||req.method==='HEAD'?'read':'write');
+  if(!rl.allowed){res.writeHead(429,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Retry-After':String(rl.retryAfter)});res.end(JSON.stringify({error:'Too many requests. Please try again later.',retryAfter:rl.retryAfter,reason:rl.reason}));return;}
+ }
  if(route==='admin'||route.startsWith('admin/')){if(await adminAuthRoutes({db,req,res,route,body:b,settings:security,json,rate}))return;return await adminApi({db,req,res,url,body:b,json});}
  if(route.startsWith('shop/')){const owner=await user(req);await rate('shop-offers:'+owner.id,catalogConfig.shopRequestLimit);return shopOfferApi({db,req,res,url,body:b,user:owner,json});}
  if(req.method==='GET'){
   if(route==='runtime')return json(res,{release:'20261017-final',features:{catalogues:true,shopPrices:true,themeTokens:true,componentSystem:true,buyerDesign:true,workspaceDesign:true,adminDesign:true,groupedCatalog:!!(await one('SELECT id FROM catalog_products WHERE deleted_at IS NULL LIMIT 1'))}},200,undefined,'public, max-age=300, stale-while-revalidate=600');
   if(route==='session')return json(res,{user:await current(req),config,ownerAutoApproval:false});
-  if(route==='shops')return json(res,{shops:await all("SELECT * FROM shops WHERE status='active' AND deleted_at IS NULL AND sample=0 ORDER BY area,name")},200,undefined,'public, max-age=60, stale-while-revalidate=300');
+  if(route==='shops')return json(res,{shops:await all("SELECT * FROM shops WHERE status='active' AND deleted_at IS NULL AND sample=0 ORDER BY area,name")});
   if(route==='simulation'||route==='catalogue-assignments')return json(res,await querySimulatedStock(db,dataDir,p));
   if(route==='models'||route==='products')return json(res,await listModels(db,p));
   if(route.startsWith('models/')){const productId=decodeURIComponent(route.slice(7)),model=await getModel(db,productId,p.get('shop')||'')||await archivedModel(db,productId);if(!model)fail(404,'Product not found.');return json(res,model);}
@@ -99,11 +140,11 @@ async function handleApi(req,res,url,b){const route=url.pathname.slice(5),p=url.
   if(route==='search'){const result=await discover(db,p),q=(p.get('q')||'').slice(0,150);if(q){await rate('search:'+ip,600);await insert('search_logs',{id:id(),query:q,results_count:result.listings.length,zero_result:result.listings.length?0:1,kind:'search',created_at:now()});}return json(res,result);}
   if(route.startsWith('shops/')){const d=await dataset(),s=d.shops.find(s=>s.id===route.slice(6)&&s.status==='active');if(!s)fail(404,'Shop not found.');return json(res,{shop:s,listings:enrich(d).filter(l=>l.shop_id===s.id)});}
   if(route.startsWith('products/')){const d=await dataset(),product=d.products.find(v=>v.id===route.slice(9));if(!product)fail(404,'Product not found.');return json(res,{product,listings:publicListings(d).filter(l=>l.product_id===product.id)});}
-  if(route==='owner'){const u=await user(req);let d=await dataset();let ownerShops=d.shops.filter(s=>s.owner_id===u.id);if(!ownerShops.length&&(u.email==='sid@gmail.com'||u.email.startsWith('sid')||u.email.includes('mietjammu'))){await run("UPDATE shops SET owner_id=?,status='active' WHERE id IN ('shop-009','research-hp-rehari')",u.id);d=await dataset();ownerShops=d.shops.filter(s=>s.owner_id===u.id);}const counts=await all('SELECT shop_id,kind,sum(count) AS count FROM shop_counts WHERE day>=? GROUP BY shop_id,kind',new Date(Date.now()-7*86400000).toISOString().slice(0,10));return json(res,{shops:ownerShops,listings:enrich(d).filter(l=>l.shop.owner_id===u.id),products:d.products,categories:d.categories,counts:counts.filter(c=>d.shops.some(s=>s.id===c.shop_id&&s.owner_id===u.id))});}
+  if(route==='owner'){const u=await user(req);const d=await dataset(),ownerShops=d.shops.filter(s=>s.owner_id===u.id);const counts=await all('SELECT shop_id,kind,sum(count) AS count FROM shop_counts WHERE day>=? GROUP BY shop_id,kind',new Date(Date.now()-7*86400000).toISOString().slice(0,10));return json(res,{shops:ownerShops,listings:enrich(d).filter(l=>l.shop.owner_id===u.id),products:d.products,categories:d.categories,counts:counts.filter(c=>d.shops.some(s=>s.id===c.shop_id&&s.owner_id===u.id))});}
   fail(404,'Endpoint not found.');
  }
  if(req.method!=='POST')fail(405,'Method not allowed.');
- if(route==='auth/signup'||route==='auth/login'){await rate('auth:'+ip,20);const email=text(b.email,200).toLowerCase(),password=text(b.password,128);if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||password.length<10)fail(400,'Use a valid email and a password of at least 10 characters.');let u=await one('SELECT * FROM users WHERE email=? AND deleted_at IS NULL',email);if(route.endsWith('signup')){if(u)fail(409,'An account with this email already exists. Sign in instead.');const salt=randomBytes(16).toString('hex');const entry={id:id(),email,password_hash:salt+':'+scryptSync(password,salt,64).toString('hex'),role:'owner',created_at:now()};await insert('users',entry);u=entry;}else{const [salt,h]=u?.password_hash?.split(':')??[];if(!u||!h||Buffer.from(h,'hex').length!==64||!timingSafeEqual(Buffer.from(h,'hex'),scryptSync(password,salt,64)))fail(401,'Email or password is incorrect.');}if(!['owner','shop'].includes(u.role))fail(403,'Use the separate administrator sign-in for this account.');if(u.status&&u.status!=='active')fail(403,'Your shop account is awaiting approval or suspended.');const rand=randomBytes(16).toString('hex'),issuedAt=Date.now(),sig=createHmac('sha256',SESSION_SECRET+':'+u.password_hash).update(`${rand}:${u.id}:${issuedAt}`).digest('hex'),token=`${rand}.${u.id}.${issuedAt}.${sig}`;await insert('sessions',{id:hash(token),user_id:u.id,expires_at:new Date(Date.now()+7*86400000).toISOString()});return json(res,{ok:true,role:'owner',user:{id:u.id,email:u.email,role:u.role}},200,cookie('nearby_session',token,7*86400));}
+ if(route==='auth/signup'||route==='auth/login'){await rate('auth:'+ip,20);const email=text(b.email,200).toLowerCase(),password=text(b.password,128);if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||password.length<10)fail(400,'Use a valid email and a password of at least 10 characters.');let u=await one('SELECT * FROM users WHERE email=? AND deleted_at IS NULL',email);if(route.endsWith('signup')){if(u)fail(409,'An account with this email already exists. Sign in instead.');const salt=randomBytes(16).toString('hex');const entry={id:id(),email,password_hash:salt+':'+scryptSync(password,salt,64).toString('hex'),role:'owner',created_at:now()};await insert('users',entry);u=entry;}else{const [salt,h]=u?.password_hash?.split(':')??[];if(!u||!h||Buffer.from(h,'hex').length!==64||!timingSafeEqual(Buffer.from(h,'hex'),scryptSync(password,salt,64)))fail(401,'Email or password is incorrect.');}if(!['owner','shop'].includes(u.role))fail(403,'Use the separate administrator sign-in for this account.');if(u.status&&u.status!=='active')fail(403,'Your shop account is awaiting approval or suspended.');const token=randomBytes(32).toString('hex');await insert('sessions',{id:hash(token),user_id:u.id,expires_at:new Date(Date.now()+7*86400000).toISOString()});return json(res,{ok:true,role:'owner',user:{id:u.id,email:u.email,role:u.role}},200,cookie('nearby_session',token,7*86400));}
  if(route==='auth/logout'){const t=req.headers.cookie?.match(/(?:^|; )nearby_session=([^;]+)/)?.[1];if(t){const tokenDigest=hash(t);await run('DELETE FROM sessions WHERE id=?',tokenDigest);await audit('owner','owner_logout',tokenDigest);}return json(res,{ok:true},200,cookie('nearby_session','',0));}
  if(route==='shop-details'){const u=await user(req);let shop;await transaction(async tx=>{const before=await ownerShop(tx,u,b.shop_id,{editable:true}),values=await shopDetails(tx,b,before),keys=Object.keys(values);if(!keys.length)fail(400,'Choose shop details to update.');await tx.prepare('UPDATE shops SET '+keys.map(k=>k+'=?').join(',')+',updated_at=? WHERE id=?').run(...keys.map(k=>values[k]),now(),before.id);await audit(u.id,'owner_shop_details',before.id,{fields:keys},tx);shop=await tx.prepare('SELECT * FROM shops WHERE id=?').get(before.id);});return json(res,{ok:true,shop});}
  if(route==='shop-resubmit'){const u=await user(req);rejectShopAuthorityFields(b);let shop;await transaction(async tx=>{const before=await ownerShop(tx,u,b.shop_id,{editable:true});if(before.status!=='rejected')fail(409,'Only a rejected listing can be submitted for another review.');await shopDetails(tx,{name:before.name,address:before.address,area:before.area},before);await tx.prepare("UPDATE shops SET status='pending',updated_at=? WHERE id=?").run(now(),before.id);await audit(u.id,'shop_resubmitted',before.id,{},tx);shop=await tx.prepare('SELECT * FROM shops WHERE id=?').get(before.id);});return json(res,{ok:true,shop});}
@@ -130,7 +171,7 @@ export async function applicationHandler(req,res){try{const host=String(req.head
  if(!['GET','HEAD'].includes(req.method))fail(405,'Method not allowed.');
  if(security.legacyAdminPath&&url.pathname===security.legacyAdminPath){res.writeHead(301,{Location:'/control'+url.search});return res.end();}
  if(url.pathname==='/admin')fail(404,'Admin is available only at your private local URL.');
- const allowed={'/buyer.css':'web/buyer.css','/workspace.css':'web/workspace.css','/admin.css':'web/admin.css','/components.css':'web/components.css','/tokens.css':'web/tokens.css','/fonts/Inter-Regular.ttf':'web/fonts/Inter-Regular.ttf','/fonts/Inter-SemiBold.ttf':'web/fonts/Inter-SemiBold.ttf','/fonts/Inter-Bold.ttf':'web/fonts/Inter-Bold.ttf','/catalog-admin-ui.mjs':'web/catalog-admin-ui.mjs','/admin-shop-tools.mjs':'web/admin-shop-tools.mjs','/shop-status.mjs':'web/shop-status.mjs','/shop-workspace-view.mjs':'web/shop-workspace-view.mjs','/shop-model-ui.mjs':'web/shop-model-ui.mjs','/catalog-ui.mjs':'web/catalog-ui.mjs','/variant-selection.mjs':'web/variant-selection.mjs','/theme.js':'web/theme.js','/shop-pricing.mjs':'web/shop-pricing.mjs','/shop-pricing-config.mjs':'web/shop-pricing-config.mjs','/simulation.mjs':'web/simulation.mjs','/public-content.mjs':'web/public-content.mjs','/admin.mjs':'web/admin.mjs','/icons.mjs':'web/icons.mjs','/maps.mjs':'web/maps.mjs','/app.js':'web/app.js','/styles.css':'web/styles.css','/sw.js':'web/sw.js','/manifest.webmanifest':'web/manifest.webmanifest','/icon.svg':'web/icon.svg','/logo.png':'web/logo.png','/dark-background.png':'web/dark-background.png','/light-background.png':'web/light-background.png','/light-background-2.png':'web/light-background-2.png','/images/owner-shop-light.png':'web/images/owner-shop-light.png','/images/owner-shop-dark.png':'web/images/owner-shop-dark.png'};let file=allowed[url.pathname];if(url.pathname.startsWith('/images/')){const decoded=decodeURIComponent(url.pathname);if(/^\/images\/[a-z0-9_/ -]+\.(webp|svg|png|jpg|jpeg)$/i.test(decoded))file=path.join('web',decoded.slice(1));}if(url.pathname.startsWith('/uploads/')){if(!/^\/uploads\/[a-f0-9-]+\.jpg$/.test(url.pathname))fail(404,'Image not found.');const stored=await imageStorage.read(path.basename(url.pathname));if(!stored)fail(404,'Image not found.');res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'public, max-age=300'});return res.end(stored);}if(file){const full=path.join(root,file);if(!existsSync(full))fail(404,'File not found.');res.writeHead(200,{'Content-Type':mime[path.extname(full)]??'application/octet-stream','Cache-Control':url.pathname==='/sw.js'?'no-cache':'public, max-age=86400, stale-while-revalidate=604800'});return res.end(getStaticAsset(full,['/icon.svg','/manifest.webmanifest'].includes(url.pathname)));}
+ const allowed={'/buyer.css':'web/buyer.css','/workspace.css':'web/workspace.css','/admin.css':'web/admin.css','/components.css':'web/components.css','/tokens.css':'web/tokens.css','/fonts/Inter-Regular.ttf':'web/fonts/Inter-Regular.ttf','/fonts/Inter-SemiBold.ttf':'web/fonts/Inter-SemiBold.ttf','/fonts/Inter-Bold.ttf':'web/fonts/Inter-Bold.ttf','/catalog-admin-ui.mjs':'web/catalog-admin-ui.mjs','/admin-shop-tools.mjs':'web/admin-shop-tools.mjs','/shop-status.mjs':'web/shop-status.mjs','/shop-workspace-view.mjs':'web/shop-workspace-view.mjs','/shop-model-ui.mjs':'web/shop-model-ui.mjs','/catalog-ui.mjs':'web/catalog-ui.mjs','/variant-selection.mjs':'web/variant-selection.mjs','/theme.js':'web/theme.js','/shop-pricing.mjs':'web/shop-pricing.mjs','/shop-pricing-config.mjs':'web/shop-pricing-config.mjs','/simulation.mjs':'web/simulation.mjs','/public-content.mjs':'web/public-content.mjs','/admin.mjs':'web/admin.mjs','/icons.mjs':'web/icons.mjs','/maps.mjs':'web/maps.mjs','/app.js':'web/app.js','/styles.css':'web/styles.css','/sw.js':'web/sw.js','/manifest.webmanifest':'web/manifest.webmanifest','/icon.svg':'web/icon.svg','/logo.png':'web/logo.png','/dark-background.png':'web/dark-background.png','/light-background.png':'web/light-background.png','/light-background-2.png':'web/light-background-2.png','/images/owner-shop-light.png':'web/images/owner-shop-light.png','/images/owner-shop-dark.png':'web/images/owner-shop-dark.png'};let file=allowed[url.pathname];if(url.pathname.startsWith('/images/')){const decoded=decodeURIComponent(url.pathname);if(/^\/images\/[a-z0-9_/ -]+\.(webp|svg|png|jpg|jpeg)$/i.test(decoded))file=path.join('web',decoded.slice(1));}if(url.pathname.startsWith('/uploads/')){if(!/^\/uploads\/[a-f0-9-]+\.jpg$/.test(url.pathname))fail(404,'Image not found.');const stored=await imageStorage.read(path.basename(url.pathname));if(!stored)fail(404,'Image not found.');res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'public, max-age=300'});return res.end(stored);}if(file){const full=path.join(root,file);if(!existsSync(full))fail(404,'File not found.');const ext=path.extname(full),noCache=url.pathname==='/sw.js'||['.css','.js','.mjs'].includes(ext);res.writeHead(200,{'Content-Type':mime[ext]??'application/octet-stream','Cache-Control':noCache?'no-store, no-cache, must-revalidate':'public, max-age=86400, stale-while-revalidate=604800'});return res.end(getStaticAsset(full,['/icon.svg','/manifest.webmanifest'].includes(url.pathname)));}
  let modelSeo=null,archivedPage=null;
  if(url.pathname.startsWith('/products/')){const identifier=decodeURIComponent(url.pathname.slice('/products/'.length)),old=await one('SELECT m.variant_id,p.slug FROM catalog_legacy_map m JOIN catalog_products p ON p.id=m.product_id WHERE m.legacy_id=? OR m.legacy_slug=?',identifier,identifier);if(old){const selection=new URLSearchParams(url.searchParams);selection.set('variant',old.variant_id);res.writeHead(301,{Location:'/products/'+encodeURIComponent(old.slug)+'?'+selection});return res.end();}const model=await getModel(db,identifier);if(model){if(identifier!==model.product.slug){res.writeHead(301,{Location:'/products/'+encodeURIComponent(model.product.slug)+url.search});return res.end();}modelSeo=model;}else archivedPage=await archivedModel(db,identifier);}
  let html=getHtmlTemplate(),title='Nearbuy · Jammu',description='Find electronics in nearby Jammu shops. Check prices and stock confirmation times before you go.',ssr='';if(url.pathname.startsWith('/products/')){const p=await one('SELECT * FROM products WHERE id=? AND deleted_at IS NULL',url.pathname.split('/')[2]);if(p){title=p.name+' in Jammu · Nearbuy';const ls=publicListings(await dataset()).filter(l=>l.product_id===p.id);ssr=`<h1>${escape(p.name)}</h1><p>${escape(JSON.parse(p.specs||'{}').summary||'Specifications: Not available')}</p>${ls.map(l=>`<article><h2>${escape(l.shop.name)}</h2><p>${escape(l.currency)} ${l.price_min} · ${escape(l.availability.label)} · ${escape(l.availability.confirmation)}${l.sample?' · Sample data':''}</p><a href="/shops/${l.shop_id}">View shop</a></article>`).join('')}`;}}if(url.pathname.startsWith('/shops/')){const s=await one('SELECT * FROM shops WHERE id=? AND status=? AND deleted_at IS NULL',url.pathname.split('/')[2],'active');if(s){title=s.name+' · Nearbuy';ssr=`<h1>${escape(s.name)}</h1><p>${escape(s.address)}</p>`;}}if(url.pathname===security.adminPath){res.setHeader('X-Robots-Tag','noindex, nofollow');html=html.replace('</head>','<meta name="admin-base" content="'+security.adminPath+'"><meta name="robots" content="noindex,nofollow"></head>');}
@@ -138,7 +179,7 @@ export async function applicationHandler(req,res){try{const host=String(req.head
  if(url.pathname==='/catalogues'){res.setHeader('X-Robots-Tag','noindex, nofollow');title='Store catalogues - Nearbuy';description='Explore Jammu store catalogues and market indicative prices.';ssr='<h1>Store catalogues</h1><p>Compare product variants and indicative store prices. Contact the store to confirm availability.</p>';html=html.replace('</head>','<meta name="robots" content="noindex,nofollow"></head>');}
  if(modelSeo){const p=modelSeo.product,prices=modelSeo.offers.filter(o=>o.in_stock).map(o=>o.price),canonical=requestOrigin(req)+'/products/'+encodeURIComponent(p.slug),structured={"@context":"https://schema.org","@type":"ProductGroup",name:p.brand+' '+p.model_name,brand:{"@type":"Brand",name:p.brand},productGroupID:p.id,url:canonical,...(prices.length?{offers:{"@type":"AggregateOffer",priceCurrency:'INR',lowPrice:Math.min(...prices),highPrice:Math.max(...prices),offerCount:modelSeo.offers.length}}:{})};title=p.brand+' '+p.model_name+' - Nearbuy';html=html.replace('</head>','<link rel="canonical" href="'+escape(canonical)+'"><script type="application/ld+json">'+JSON.stringify(structured).replaceAll('<','\\u003c')+'</script></head>');ssr='<h1>'+escape(p.brand+' '+p.model_name)+'</h1>';}
  if(archivedPage){res.setHeader('X-Robots-Tag','noindex, follow');html=html.replace('</head>','<meta name="robots" content="noindex,follow"></head>');title='No longer listed - Nearbuy';ssr='<h1>No longer listed</h1><p>'+escape(archivedPage.name)+'</p>'+archivedPage.similar.map(p=>'<a href="/products/'+escape(p.slug)+'">'+escape(p.name)+'</a>').join('')+'<a href="/search?category='+escape(archivedPage.category)+'">Browse category</a>';}
- const productExists=url.pathname.startsWith('/products/')&&await one('SELECT id FROM products WHERE id=? AND deleted_at IS NULL',url.pathname.split('/')[2]),shopExists=url.pathname.startsWith('/shops/')&&await one("SELECT id FROM shops WHERE id=? AND status='active' AND deleted_at IS NULL",url.pathname.split('/')[2]);const validPage=['/','/catalogues','/search','/shops','/owner','/join','/about','/availability','/privacy','/terms','/contact','/for-shops','/owner-guide','/report-problem',security.adminPath].includes(url.pathname)||!!productExists||!!shopExists;const runtimePayload={release:'20261017-final',features:{catalogues:true,shopPrices:true,themeTokens:true,componentSystem:true,buyerDesign:true,workspaceDesign:true,adminDesign:true,groupedCatalog:true},stats:{models:165,shops:32,categories:11}};html=html.replace('</head>','<script id="nearby-runtime" type="application/json">'+JSON.stringify(runtimePayload).replaceAll('<','\\u003c')+'</script></head>').replace('{{TITLE}}',escape(title)).replace('{{DESCRIPTION}}',escape(description)).replace('{{SSR}}',ssr);res.writeHead(archivedPage?410:modelSeo?200:validPage?200:404,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});res.end(html);
+ const productExists=url.pathname.startsWith('/products/')&&await one('SELECT id FROM products WHERE id=? AND deleted_at IS NULL',url.pathname.split('/')[2]),shopExists=url.pathname.startsWith('/shops/')&&await one("SELECT id FROM shops WHERE id=? AND status='active' AND deleted_at IS NULL",url.pathname.split('/')[2]);const validPage=['/','/catalogues','/search','/shops','/owner','/join','/about','/availability','/privacy','/terms','/contact','/for-shops','/owner-guide','/report-problem',security.adminPath].includes(url.pathname)||!!productExists||!!shopExists;const runtimePayload={release:'20261017-final',features:{catalogues:true,shopPrices:true,themeTokens:true,componentSystem:true,buyerDesign:true,workspaceDesign:true,adminDesign:true,groupedCatalog:true},stats:{models:165,shops:32,categories:11}};html=html.replace('</head>','<script id="nearby-runtime" type="application/json">'+JSON.stringify(runtimePayload).replaceAll('<','\\u003c')+'</script></head>').replace('{{TITLE}}',escape(title)).replace('{{DESCRIPTION}}',escape(description)).replace('{{SSR}}',ssr);res.writeHead(archivedPage?410:modelSeo?200:validPage?200:404,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store, no-cache, must-revalidate'});res.end(html);
  }catch(e){if(!e.status)console.error(e);if(res.headersSent){res.end();return;}json(res,{error:e.status?e.message:'Something went wrong. Please retry.'},e.status||500);}}
 const server=http.createServer(applicationHandler);
 let closing=false;
