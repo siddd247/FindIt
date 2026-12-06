@@ -3,7 +3,7 @@ import {CATALOG_CONFIG as config} from '../web/shop-pricing-config.mjs?v=2026101
 const decode=row=>row?{...row,option_axes:JSON.parse(row.option_axes),specs:JSON.parse(row.specs),images:JSON.parse(row.images)}:null;
 const variant=row=>({...row,options:JSON.parse(row.options),specs:JSON.parse(row.specs),images:JSON.parse(row.images)});
 export async function modelOffers(db,productId,shopId=''){
- const offers=(await db.prepare("SELECT o.*,s.name AS shop_name,s.area,s.pincode FROM offers o JOIN catalog_variants v ON v.id=o.variant_id JOIN shops s ON s.id=o.shop_id WHERE v.product_id=? AND v.deleted_at IS NULL AND s.status='active' AND s.deleted_at IS NULL AND o.approval_status='approved'").all(productId)).filter(o=>!shopId||o.shop_id===shopId);
+ const offers=(await db.prepare("SELECT o.*,s.name AS shop_name,s.area,s.pincode,s.lat,s.lng,s.address,s.google_maps_place_url,s.verification_status FROM offers o JOIN catalog_variants v ON v.id=o.variant_id JOIN shops s ON s.id=o.shop_id WHERE v.product_id=? AND v.deleted_at IS NULL AND s.status='active' AND s.deleted_at IS NULL AND o.approval_status='approved'").all(productId)).filter(o=>!shopId||o.shop_id===shopId);
  offers.sort((a,b)=>Number(!['available','low_stock'].includes(a.stock_status))-Number(!['available','low_stock'].includes(b.stock_status))||a.price-b.price||a.shop_id.localeCompare(b.shop_id));
  return offers;
 }

@@ -31,7 +31,7 @@ test('complete owner lifecycle through Vercel entrypoints separates dashboard ac
   t.after(() => proc ? stopServer(proc) : undefined); await start();
   async function call(route, body, cookie = '') {
     const res = await fetch(base + '/api/' + route, { ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}), headers: { Origin: base, 'Content-Type': 'application/json', Cookie: cookie } });
-    return { status: res.status, data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
+    return { status: res.status, data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0], cache: res.headers.get('cache-control') };
   }
   const owner = await call('auth/signup', { email: 'owner@lifecycle.invalid', password: 'owner-lifecycle-password' });
   assert.equal(owner.status, 200); assert.equal((await call('owner', null, owner.cookie)).status, 200);
@@ -64,6 +64,9 @@ test('complete owner lifecycle through Vercel entrypoints separates dashboard ac
   assert.equal((await fetch(base + '/api/shop/offers.csv?shop=' + shopId, { headers: { Cookie: other.cookie } })).status, 403);
   assert.equal((await call('listings', { shop_id: shopId, product_id: 'life-v1', price_min: 980, currency: 'INR', status_reported: 'in_stock' }, owner.cookie)).status, 200);
   async function visible(expected) {
+    for (const endpoint of ['shops', 'models', 'models/' + model.id, 'search?q=Lifecycle%20Widget']) {
+      assert.equal((await call(endpoint)).cache, 'no-store', endpoint + ' must not serve stale moderation results');
+    }
     assert.equal((await call('shops')).data.shops.some(s => s.id === shopId), expected, 'directory');
     assert.equal((await call('search?q=Lifecycle%20Widget')).data.listings.some(l => l.shop_id === shopId), expected, 'confirmed search');
     assert.equal((await call('shops/' + shopId)).status, expected ? 200 : 404, 'shop API');
@@ -108,8 +111,18 @@ test('complete owner lifecycle through Vercel entrypoints separates dashboard ac
   assert.equal((await call('session', null, owner.cookie)).data.user.email, 'owner@lifecycle.invalid');
   assert.equal((await call('shop/status?shop=' + shopId, null, owner.cookie)).data.shop.status, 'active');
   assert.equal((await call('shop/catalog', null, owner.cookie)).data.offers.find(o => o.variant_id === 'life-v1').price, 970);
-  assert.equal((await fetch(base + image.data.url)).status, 200);
+  const imageResponse = await fetch(base + image.data.url);
+  assert.equal(imageResponse.status, 200);
+  assert.equal(imageResponse.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), Buffer.from(validJpegBase64, 'base64'));
   await visible(true);
+  const buyerModel = (await call('models/' + model.id)).data;
+  const buyerOffer = buyerModel.offers.find(o => o.shop_id === shopId && o.variant_id === 'life-v1');
+  assert.equal(buyerOffer.price, 970); assert.equal(buyerOffer.stock_status, 'available');
+  assert.equal((await call('auth/logout', {}, owner.cookie)).status, 200);
+  assert.equal((await call('session', null, owner.cookie)).data.user, null);
+  assert.equal((await call('shop/catalog', null, owner.cookie)).status, 401);
+  assert.equal((await call('shop/offer', offer, owner.cookie)).status, 401);
   assert.equal(JSON.stringify(db.prepare("SELECT * FROM shops WHERE id='existing'").get()), originalShop);
   assert.equal(JSON.stringify(db.prepare("SELECT * FROM offers WHERE shop_id='existing' ORDER BY id").all()), originalOffers);
   assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);
